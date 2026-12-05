@@ -92,7 +92,7 @@ func endpointDefinition(meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32
 	}
 }
 
-func serviceDefinition(client *kubernetes.Clientset, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) *v1.Service {
+func serviceDefinition(client kubernetes.Interface, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) *v1.Service {
 	serviceDef := &v1.Service{
 		ObjectMeta: meta,
 		Spec: v1.ServiceSpec{
@@ -123,7 +123,7 @@ func shouldRetryWithoutExternalIPs(err error) bool {
 	return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "Use of external IPs is denied by admission control")
 }
 
-func createServiceAllowingExternalIPFallback(client *kubernetes.Clientset, namespace string, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
+func createServiceAllowingExternalIPFallback(client kubernetes.Interface, namespace string, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
 	newService, err := client.CoreV1().Services(namespace).Create(
 		context.Background(),
 		desired,
@@ -145,7 +145,7 @@ func createServiceAllowingExternalIPFallback(client *kubernetes.Clientset, names
 	)
 }
 
-func updateServiceAllowingExternalIPFallback(client *kubernetes.Clientset, namespace string, existing *v1.Service, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
+func updateServiceAllowingExternalIPFallback(client kubernetes.Interface, namespace string, existing *v1.Service, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
 	existing.Labels = desired.Labels
 	existing.Spec.Type = desired.Spec.Type
 	existing.Spec.ExternalIPs = desired.Spec.ExternalIPs
@@ -165,7 +165,7 @@ func updateServiceAllowingExternalIPFallback(client *kubernetes.Clientset, names
 	return client.CoreV1().Services(namespace).Update(context.Background(), existing, metav1.UpdateOptions{})
 }
 
-func ensureEndpoints(client *kubernetes.Clientset, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32) error {
+func ensureEndpoints(client kubernetes.Interface, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32) error {
 	desired := endpointDefinition(meta, pod, requestedPort)
 	_, err := client.CoreV1().Endpoints(pod.Namespace).Create(
 		context.Background(),
@@ -210,7 +210,7 @@ func parsePortPool(s string) ([]int32, error) {
 	return pool, nil
 }
 
-func getNodePortPool(client *kubernetes.Clientset, nodeName string) ([]int32, error) {
+func getNodePortPool(client kubernetes.Interface, nodeName string) ([]int32, error) {
 	node, err := client.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
@@ -219,7 +219,7 @@ func getNodePortPool(client *kubernetes.Clientset, nodeName string) ([]int32, er
 }
 
 // Node ports are cluster wide, so every service in every namespace counts
-func usedNodePorts(client *kubernetes.Clientset) (map[int32]bool, error) {
+func usedNodePorts(client kubernetes.Interface) (map[int32]bool, error) {
 	services, err := client.CoreV1().Services("").List(context.Background(), metav1.ListOptions{})
 	if err != nil {
 		return nil, err
@@ -240,7 +240,7 @@ func isNodePortConflict(err error) bool {
 }
 
 // Creates the service with a free node port from the node's pool, or lets the apiserver pick one if the node has no pool
-func createServiceFromNodePortPool(client *kubernetes.Clientset, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
+func createServiceFromNodePortPool(client kubernetes.Interface, desired *v1.Service, pod *v1.Pod) (*v1.Service, error) {
 	pool, err := getNodePortPool(client, pod.Spec.NodeName)
 	if err != nil {
 		return nil, err
@@ -271,7 +271,7 @@ func createServiceFromNodePortPool(client *kubernetes.Clientset, desired *v1.Ser
 	return nil, fmt.Errorf("%w: node '%s' has %d ports, all in use", errNodePortPoolExhausted, pod.Spec.NodeName, len(pool))
 }
 
-func ensureService(client *kubernetes.Clientset, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) (*v1.Service, error) {
+func ensureService(client kubernetes.Interface, meta metav1.ObjectMeta, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) (*v1.Service, error) {
 	desired := serviceDefinition(client, meta, pod, requestedPort, cachedExternalIPs)
 	newService, err := createServiceFromNodePortPool(client, desired, pod)
 	if err == nil {
@@ -297,7 +297,7 @@ func ensureService(client *kubernetes.Clientset, meta metav1.ObjectMeta, pod *v1
 	return existing, nil
 }
 
-func reconcileService(client *kubernetes.Clientset, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) error {
+func reconcileService(client kubernetes.Interface, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) error {
 	if pod.Annotations[podPortToAnnotation(requestedPort)] != "" {
 		log.Printf("[%s] Pod already has service annotation for port %d. Skipping recreation.", pod.Name, requestedPort)
 		return nil
@@ -333,7 +333,7 @@ func reconcileService(client *kubernetes.Clientset, pod *v1.Pod, requestedPort i
 	return nil
 }
 
-func getOrFetchExternalNodeIp(client *kubernetes.Clientset, nodeName string, cachedExternalIPs map[string]string) string {
+func getOrFetchExternalNodeIp(client kubernetes.Interface, nodeName string, cachedExternalIPs map[string]string) string {
 	ip := ""
 	knowsIP := false
 	if ip, knowsIP = cachedExternalIPs[nodeName]; !knowsIP {
@@ -355,7 +355,7 @@ func getOrFetchExternalNodeIp(client *kubernetes.Clientset, nodeName string, cac
 	return ip
 }
 
-func addPodPortAnnotation(client *kubernetes.Clientset, pod *v1.Pod, requestedPort int32, dynamicPort int32) error {
+func addPodPortAnnotation(client kubernetes.Interface, pod *v1.Pod, requestedPort int32, dynamicPort int32) error {
 	// This is kinda hacky, since we need to ensure that .metadata.annotations is available
 	serializedJson := []byte(`{
 	"kind": "Pod",
@@ -381,7 +381,7 @@ func addPodPortAnnotation(client *kubernetes.Clientset, pod *v1.Pod, requestedPo
 	return err
 }
 
-func deleteService(client *kubernetes.Clientset, namespace string, serviceName string) error {
+func deleteService(client kubernetes.Interface, namespace string, serviceName string) error {
 	err := client.CoreV1().Services(namespace).Delete(context.Background(), serviceName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -389,7 +389,7 @@ func deleteService(client *kubernetes.Clientset, namespace string, serviceName s
 	return err
 }
 
-func deleteEndpoint(client *kubernetes.Clientset, namespace string, endpointName string) error {
+func deleteEndpoint(client kubernetes.Interface, namespace string, endpointName string) error {
 	err := client.CoreV1().Endpoints(namespace).Delete(context.Background(), endpointName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -397,7 +397,7 @@ func deleteEndpoint(client *kubernetes.Clientset, namespace string, endpointName
 	return err
 }
 
-func deletePodServices(client *kubernetes.Clientset, pod *v1.Pod) error {
+func deletePodServices(client kubernetes.Interface, pod *v1.Pod) error {
 	requestedPorts, err := splitHostportStrings(pod.Labels[labelKey])
 	if err != nil {
 		return err
@@ -420,9 +420,23 @@ func deletePodServices(client *kubernetes.Clientset, pod *v1.Pod) error {
 	return nil
 }
 
-func handlePodEvent(client *kubernetes.Clientset, eventType watch.EventType, pod *v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) error {
+// Pods in a terminal phase never run again, but are not deleted automatically when owned by a ReplicaSet
+// (e.g. pods rejected with UnexpectedAdmissionError after a kubelet restart), so their ports must be released early
+func isPodTerminated(pod *v1.Pod) bool {
+	return pod.Status.Phase == v1.PodFailed || pod.Status.Phase == v1.PodSucceeded
+}
+
+// Whether the event releases the pod's services (and therefore its node ports)
+func isReleaseEvent(eventType watch.EventType, pod *v1.Pod) bool {
+	return eventType == watch.Deleted || isPodTerminated(pod)
+}
+
+func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod *v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) error {
 	namespacedPodName := pod.Namespace + "/" + pod.Name // Prevent multiple attempts of creating a service
-	if eventType == watch.Deleted {
+	if isReleaseEvent(eventType, pod) {
+		if eventType != watch.Deleted {
+			log.Printf("[%s] Releasing services because the pod is %s.", pod.Name, pod.Status.Phase)
+		}
 		delete(handledPods, namespacedPodName)
 		err := deletePodServices(client, pod)
 		if err != nil {
@@ -464,7 +478,7 @@ func handlePodEvent(client *kubernetes.Clientset, eventType watch.EventType, pod
 
 // Retries pods whose services could not be created; a pod may not get another event for a long time
 // (e.g. it waits for a pool port that is freed when another pod is deleted)
-func retryFailedPods(client *kubernetes.Clientset, failedPods map[string]*v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) {
+func retryFailedPods(client kubernetes.Interface, failedPods map[string]*v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) {
 	for key, old := range failedPods {
 		// List instead of Get: the ClusterRole only grants list/watch/patch on pods
 		pods, err := client.CoreV1().Pods(old.Namespace).List(context.Background(), metav1.ListOptions{
@@ -487,7 +501,7 @@ func retryFailedPods(client *kubernetes.Clientset, failedPods map[string]*v1.Pod
 	}
 }
 
-func podManagerRoutine(client *kubernetes.Clientset, namespace string) {
+func podManagerRoutine(client kubernetes.Interface, namespace string) {
 	cachedExternalIPs := make(map[string]string)
 	handledPods := make(map[string]bool)
 	failedPods := make(map[string]*v1.Pod)
@@ -525,8 +539,8 @@ func podManagerRoutine(client *kubernetes.Clientset, namespace string) {
 				} else {
 					delete(failedPods, key)
 				}
-				// A deleted pod frees its node ports, give waiting pods a chance right away
-				if event.Type == watch.Deleted && err == nil {
+				// A deleted or terminated pod frees its node ports, give waiting pods a chance right away
+				if isReleaseEvent(event.Type, pod) && err == nil {
 					retryFailedPods(client, failedPods, handledPods, cachedExternalIPs)
 				}
 			case <-retryTicker.C:
@@ -537,7 +551,7 @@ func podManagerRoutine(client *kubernetes.Clientset, namespace string) {
 	}
 }
 
-func deleteStaleResources(client *kubernetes.Clientset, namespace string) error {
+func deleteStaleResources(client kubernetes.Interface, namespace string) error {
 	pods, err := client.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{
 		LabelSelector: labelKey,
 	})
@@ -561,6 +575,9 @@ func deleteStaleResources(client *kubernetes.Clientset, namespace string) error 
 
 	knownPods := make(map[string]bool, len(pods.Items))
 	for _, pod := range pods.Items {
+		if isPodTerminated(&pod) {
+			continue
+		}
 		knownPods[pod.Namespace+"/"+pod.Name] = true
 	}
 
@@ -589,7 +606,7 @@ func deleteStaleResources(client *kubernetes.Clientset, namespace string) error 
 	return nil
 }
 
-func serviceManagerRoutine(client *kubernetes.Clientset, namespace string) {
+func serviceManagerRoutine(client kubernetes.Interface, namespace string) {
 	err := deleteStaleResources(client, namespace)
 	if err != nil {
 		logErr.Panicf("Error while deleting stale resources %s", err)
