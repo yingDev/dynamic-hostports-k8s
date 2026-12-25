@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -41,7 +42,7 @@ func TestTerminatedPodReleasesNodePorts(t *testing.T) {
 	holder := testPod("holder", v1.PodRunning)
 	waiting := testPod("waiting", v1.PodRunning)
 	client := fake.NewSimpleClientset(testNodeWithPool("30001-30002"), holder, waiting)
-	handled := map[string]bool{}
+	handled := map[string]string{}
 	ips := map[string]string{}
 
 	if err := handlePodEvent(client, watch.Added, holder, handled, ips); err != nil {
@@ -91,5 +92,74 @@ func TestDeleteStaleResourcesReleasesTerminatedPods(t *testing.T) {
 	}
 	if serviceExists(t, client, "failed-8080") {
 		t.Fatal("service of the failed pod was kept")
+	}
+}
+
+func assertEndpointIP(t *testing.T, client kubernetes.Interface, name string, want string) {
+	t.Helper()
+	endpoints, err := client.CoreV1().Endpoints(testNamespace).Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := endpoints.Subsets[0].Addresses[0].IP; got != want {
+		t.Fatalf("endpoint %s points to %s, want %s", name, got, want)
+	}
+}
+
+// After a node reboot the pod keeps its name and annotations but gets a new IP. The endpoints must follow it and
+// the node ports must stay the same, even if the pool is full
+func TestPodIPChangeUpdatesEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		controllerRestart bool
+	}{{"controller keeps running", false}, {"controller restarted too", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(testNodeWithPool("30001-30002"), testPod("pod", v1.PodRunning))
+			handled := map[string]string{}
+			ips := map[string]string{}
+			getPod := func() *v1.Pod {
+				pod, err := client.CoreV1().Pods(testNamespace).Get(context.Background(), "pod", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return pod
+			}
+
+			if err := handlePodEvent(client, watch.Added, getPod(), handled, ips); err != nil {
+				t.Fatal(err)
+			}
+			assertEndpointIP(t, client, "pod-8080", "10.0.0.1")
+			before := getPod().Annotations
+
+			if tc.controllerRestart {
+				handled = map[string]string{}
+				// The first event may still carry the IP from before the reboot
+				if err := handlePodEvent(client, watch.Added, getPod(), handled, ips); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pod := getPod()
+			pod.Status.PodIP = "10.0.0.2"
+			if err := handlePodEvent(client, watch.Modified, pod, handled, ips); err != nil {
+				t.Fatal(err)
+			}
+
+			assertEndpointIP(t, client, "pod-8080", "10.0.0.2")
+			assertEndpointIP(t, client, "pod-2222", "10.0.0.2")
+			after := getPod().Annotations
+			for _, port := range []int32{8080, 2222} {
+				key := podPortToAnnotation(port)
+				if before[key] == "" || before[key] != after[key] {
+					t.Fatalf("node port of %d changed: %q -> %q", port, before[key], after[key])
+				}
+				service, err := client.CoreV1().Services(testNamespace).Get(context.Background(), podPortToServiceName(pod, port), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := strconv.Itoa(int(service.Spec.Ports[0].NodePort)); got != after[key] {
+					t.Fatalf("service node port %s does not match annotation %s", got, after[key])
+				}
+			}
+		})
 	}
 }

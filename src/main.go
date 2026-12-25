@@ -298,12 +298,6 @@ func ensureService(client kubernetes.Interface, meta metav1.ObjectMeta, pod *v1.
 }
 
 func reconcileService(client kubernetes.Interface, pod *v1.Pod, requestedPort int32, cachedExternalIPs map[string]string) error {
-	if pod.Annotations[podPortToAnnotation(requestedPort)] != "" {
-		log.Printf("[%s] Pod already has service annotation for port %d. Skipping recreation.", pod.Name, requestedPort)
-		return nil
-	}
-	log.Printf("[%s] Reconcile service for port %d", pod.Name, requestedPort)
-
 	serviceName := podPortToServiceName(pod, requestedPort)
 
 	meta := metav1.ObjectMeta{
@@ -314,6 +308,13 @@ func reconcileService(client kubernetes.Interface, pod *v1.Pod, requestedPort in
 			forPodLabelKey:    pod.Name,
 		},
 	}
+
+	if pod.Annotations[podPortToAnnotation(requestedPort)] != "" {
+		// The service (and its node port) is kept, but the pod IP changes when the pod sandbox is recreated, e.g. after a node reboot
+		log.Printf("[%s] Pod already has service annotation for port %d. Only updating endpoint to %s.", pod.Name, requestedPort, pod.Status.PodIP)
+		return ensureEndpoints(client, meta, pod, requestedPort)
+	}
+	log.Printf("[%s] Reconcile service for port %d", pod.Name, requestedPort)
 
 	err := ensureEndpoints(client, meta, pod, requestedPort)
 	if err != nil {
@@ -431,7 +432,7 @@ func isReleaseEvent(eventType watch.EventType, pod *v1.Pod) bool {
 	return eventType == watch.Deleted || isPodTerminated(pod)
 }
 
-func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod *v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) error {
+func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod *v1.Pod, handledPods map[string]string, cachedExternalIPs map[string]string) error {
 	namespacedPodName := pod.Namespace + "/" + pod.Name // Prevent multiple attempts of creating a service
 	if isReleaseEvent(eventType, pod) {
 		if eventType != watch.Deleted {
@@ -443,13 +444,14 @@ func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod 
 			return err
 		}
 	} else {
-		if handledPods[namespacedPodName] {
-			log.Printf("[%s] Ignoring pod because it was already handled.", pod.Name)
+		if pod.Status.PodIP == "" {
+			log.Printf("[%s] Ignoring pod because it does not have an ip.", pod.Name)
 			return nil
 		}
 
-		if pod.Status.PodIP == "" {
-			log.Printf("[%s] Ignoring pod because it does not have an ip.", pod.Name)
+		// Handle the pod again when its IP changed, otherwise the endpoints keep pointing to the old IP
+		if handledPods[namespacedPodName] == pod.Status.PodIP {
+			log.Printf("[%s] Ignoring pod because it was already handled.", pod.Name)
 			return nil
 		}
 
@@ -470,7 +472,7 @@ func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod 
 			}
 		}
 
-		handledPods[namespacedPodName] = true
+		handledPods[namespacedPodName] = pod.Status.PodIP
 	}
 
 	return nil
@@ -478,7 +480,7 @@ func handlePodEvent(client kubernetes.Interface, eventType watch.EventType, pod 
 
 // Retries pods whose services could not be created; a pod may not get another event for a long time
 // (e.g. it waits for a pool port that is freed when another pod is deleted)
-func retryFailedPods(client kubernetes.Interface, failedPods map[string]*v1.Pod, handledPods map[string]bool, cachedExternalIPs map[string]string) {
+func retryFailedPods(client kubernetes.Interface, failedPods map[string]*v1.Pod, handledPods map[string]string, cachedExternalIPs map[string]string) {
 	for key, old := range failedPods {
 		// List instead of Get: the ClusterRole only grants list/watch/patch on pods
 		pods, err := client.CoreV1().Pods(old.Namespace).List(context.Background(), metav1.ListOptions{
@@ -503,7 +505,7 @@ func retryFailedPods(client kubernetes.Interface, failedPods map[string]*v1.Pod,
 
 func podManagerRoutine(client kubernetes.Interface, namespace string) {
 	cachedExternalIPs := make(map[string]string)
-	handledPods := make(map[string]bool)
+	handledPods := make(map[string]string) // namespace/name => pod IP the endpoints point to
 	failedPods := make(map[string]*v1.Pod)
 	retryTicker := time.NewTicker(retryInterval)
 
